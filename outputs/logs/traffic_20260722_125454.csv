@@ -1,0 +1,2 @@
+timestamp,vehicle_count,density,occupancy,traffic_level,congestion_index,predicted_density,prediction_method,green_time,signal,fps,plates
+2026-07-22 12:54:57,0,0.0,0.0,LOW,0.0,0.0,Current Value,15.0,GREEN,30.0,

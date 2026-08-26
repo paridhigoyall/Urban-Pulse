@@ -1,132 +1,501 @@
 """
-Urban Pulse - Improved Vehicle Detection Module
-Overcomes shortcomings:
-  - Night-time ANPR accuracy (74%) → enhanced with CLAHE + super-resolution
-  - Sudden traffic surges → LSTM predictor replaces 5-frame moving average
-  - Indian traffic classes (auto-rickshaw, two-wheeler) added
-  - Multi-intersection coordination hook added
+Urban Pulse v2
+Vehicle Detection Module
+
+Author : Paridhi Goyal
+Version : 2.0
+
+Features
+--------
+✓ YOLOv8 Vehicle Detection
+✓ Automatic CPU / CUDA Selection
+✓ Night Image Enhancement (CLAHE)
+✓ ROI Support
+✓ Tracking Ready
+✓ Performance Metrics
+✓ Clean Detection Objects
 """
+
+from __future__ import annotations
+
+import logging
+import time
+from pathlib import Path
+from typing import Dict, List, Tuple
 
 import cv2
 import numpy as np
-from ultralytics import YOLO
 import torch
-from pathlib import Path
-import logging
+from ultralytics import YOLO
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+from backend.config import config
+
+# ==========================================================
+# Logger
+# ==========================================================
+
+logger = logging.getLogger("UrbanPulse.Detector")
 
 
-# ─────────────────────────────────────────────
-# Config
-# ─────────────────────────────────────────────
-MODEL_PATH = "yolov8n.pt"           # swap for fine-tuned CityCam / local weights
-CONF_THRESHOLD = 0.40
-IOU_THRESHOLD  = 0.45
-IMG_SIZE       = 640
-CLASSES        = {0: "car", 1: "bus", 2: "motorcycle"}   # extended for Indian traffic
-INDIAN_CLASSES = {3: "auto_rickshaw", 4: "two_wheeler", 5: "truck"}
+# ==========================================================
+# COCO Vehicle Classes
+# ==========================================================
 
+COCO_VEHICLE_CLASSES = {
+    2: "car",
+    3: "motorcycle",
+    5: "bus",
+    7: "truck",
+    1: "bicycle",
+}
+
+
+# ==========================================================
+# Vehicle Detector
+# ==========================================================
 
 class VehicleDetector:
     """
-    YOLOv8n-based detector with night-mode preprocessing.
+    YOLOv8 Vehicle Detector
 
-    Improvements over paper baseline
-    ---------------------------------
-    1. CLAHE applied to ALL frames (not just "low-light"), intensity
-       scaled dynamically from mean luminance.
-    2. Super-resolution upscaling (2×) for small ROIs before ANPR crop.
-    3. Separate confidence thresholds per class.
-    4. Returns rich metadata for multi-intersection coordinator.
+    Returns structured detections ready for
+
+        Density
+        Prediction
+        Signal Controller
+        Dashboard
+        Analytics
     """
 
-    def __init__(self, model_path: str = MODEL_PATH, device: str = "auto"):
-        self.device = self._resolve_device(device)
-        logger.info(f"Loading YOLO model on {self.device} …")
-        self.model = YOLO(model_path)
+    def __init__(self):
+
+        logger.info("Initializing Vehicle Detector...")
+
+        self.device = self._select_device()
+
+        logger.info(f"Using device : {self.device}")
+
+        self.model = YOLO(str(config.MODEL_PATH))
+
         self.model.to(self.device)
-        self.clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
 
-    # ── helpers ────────────────────────────────
-    @staticmethod
-    def _resolve_device(device: str) -> str:
-        if device == "auto":
-            return "cuda" if torch.cuda.is_available() else "cpu"
-        return device
+        self.confidence = config.CONFIDENCE
 
-    def _adaptive_clahe(self, frame: np.ndarray) -> np.ndarray:
-        """Apply CLAHE only when luminance is below threshold."""
-        lab   = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
-        l, a, b = cv2.split(lab)
-        mean_l = float(l.mean())
-        if mean_l < 100:                          # dark / night frame
-            l = self.clahe.apply(l)
-        return cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2BGR)
+        self.iou = config.IOU
 
-    @staticmethod
-    def _sr_upscale(roi: np.ndarray, scale: int = 2) -> np.ndarray:
-        """Bicubic upscale (replace with ESRGAN for production)."""
-        h, w = roi.shape[:2]
-        return cv2.resize(roi, (w * scale, h * scale),
-                          interpolation=cv2.INTER_CUBIC)
+        self.image_size = config.IMAGE_SIZE
 
-    # ── main interface ──────────────────────────
-    def detect(self, frame: np.ndarray, roi_mask: np.ndarray | None = None):
+        self.allowed_classes = COCO_VEHICLE_CLASSES
+
+        self.clahe = cv2.createCLAHE(
+            clipLimit=3.0,
+            tileGridSize=(8, 8)
+        )
+
+        logger.info("YOLO model loaded successfully.")
+
+    # ------------------------------------------------------
+    # Device Selection
+    # ------------------------------------------------------
+
+    def _select_device(self):
+
+        if config.DEVICE.lower() == "cpu":
+            return "cpu"
+
+        if config.DEVICE.lower() == "cuda":
+
+            if torch.cuda.is_available():
+                return "cuda"
+
+            logger.warning("CUDA requested but unavailable.")
+
+            return "cpu"
+
+        # Auto
+
+        if torch.cuda.is_available():
+            return "cuda"
+
+        if hasattr(torch.backends, "mps"):
+
+            if torch.backends.mps.is_available():
+                return "mps"
+
+        return "cpu"
+    # ------------------------------------------------------
+    # Image Enhancement
+    # ------------------------------------------------------
+
+    def _enhance_frame(self, frame: np.ndarray) -> np.ndarray:
         """
-        Parameters
-        ----------
-        frame    : BGR image (H × W × 3)
-        roi_mask : binary mask limiting detection zone (optional)
+        Enhance low-light images using adaptive CLAHE.
+        """
+
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+
+        l, a, b = cv2.split(lab)
+
+        if l.mean() < 100:
+            l = self.clahe.apply(l)
+
+        enhanced = cv2.merge((l, a, b))
+
+        return cv2.cvtColor(enhanced, cv2.COLOR_LAB2BGR)
+
+
+    # ------------------------------------------------------
+    # ROI Mask
+    # ------------------------------------------------------
+
+    def _apply_roi(
+        self,
+        frame: np.ndarray,
+        roi_mask: np.ndarray | None
+    ) -> np.ndarray:
+
+        if roi_mask is None:
+            return frame
+
+        return cv2.bitwise_and(frame, frame, mask=roi_mask)
+
+
+    # ------------------------------------------------------
+    # Vehicle Center
+    # ------------------------------------------------------
+
+    @staticmethod
+    def _center(box):
+
+        x1, y1, x2, y2 = box
+
+        return (
+            int((x1 + x2) / 2),
+            int((y1 + y2) / 2),
+        )
+
+
+    # ------------------------------------------------------
+    # Bounding Box Area
+    # ------------------------------------------------------
+
+    @staticmethod
+    def _area(box):
+
+        x1, y1, x2, y2 = box
+
+        return max(0, x2 - x1) * max(0, y2 - y1)
+
+
+    # ------------------------------------------------------
+    # Emergency Vehicle Heuristic
+    # ------------------------------------------------------
+
+    def _detect_emergency(
+        self,
+        class_name: str,
+        box,
+        frame_shape
+    ) -> bool:
+        """
+        Temporary heuristic.
+
+        Can later be replaced with
+        ambulance/firetruck classifier.
+        """
+
+        if class_name != "bus":
+            return False
+
+        frame_area = frame_shape[0] * frame_shape[1]
+
+        if self._area(box) > frame_area * 0.15:
+            return True
+
+        return False
+
+
+    # ------------------------------------------------------
+    # Run YOLO
+    # ------------------------------------------------------
+
+    def _infer(self, frame):
+
+        return self.model.predict(
+
+            frame,
+
+            imgsz=self.image_size,
+
+            conf=self.confidence,
+
+            iou=self.iou,
+
+            device=self.device,
+
+            verbose=False,
+
+        )[0]
+    # ------------------------------------------------------
+    # Image Enhancement
+    # ------------------------------------------------------
+
+    def _enhance_frame(self, frame: np.ndarray) -> np.ndarray:
+        """
+        Enhance low-light images using adaptive CLAHE.
+        """
+
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+
+        l, a, b = cv2.split(lab)
+
+        if l.mean() < 100:
+            l = self.clahe.apply(l)
+
+        enhanced = cv2.merge((l, a, b))
+
+        return cv2.cvtColor(enhanced, cv2.COLOR_LAB2BGR)
+
+
+    # ------------------------------------------------------
+    # ROI Mask
+    # ------------------------------------------------------
+
+    def _apply_roi(
+        self,
+        frame: np.ndarray,
+        roi_mask: np.ndarray | None
+    ) -> np.ndarray:
+
+        if roi_mask is None:
+            return frame
+
+        return cv2.bitwise_and(frame, frame, mask=roi_mask)
+
+
+    # ------------------------------------------------------
+    # Vehicle Center
+    # ------------------------------------------------------
+
+    @staticmethod
+    def _center(box):
+
+        x1, y1, x2, y2 = box
+
+        return (
+            int((x1 + x2) / 2),
+            int((y1 + y2) / 2),
+        )
+
+
+    # ------------------------------------------------------
+    # Bounding Box Area
+    # ------------------------------------------------------
+
+    @staticmethod
+    def _area(box):
+
+        x1, y1, x2, y2 = box
+
+        return max(0, x2 - x1) * max(0, y2 - y1)
+
+
+    # ------------------------------------------------------
+    # Emergency Vehicle Heuristic
+    # ------------------------------------------------------
+
+    def _detect_emergency(
+        self,
+        class_name: str,
+        box,
+        frame_shape
+    ) -> bool:
+        """
+        Temporary heuristic.
+
+        Can later be replaced with
+        ambulance/firetruck classifier.
+        """
+
+        if class_name != "bus":
+            return False
+
+        frame_area = frame_shape[0] * frame_shape[1]
+
+        if self._area(box) > frame_area * 0.15:
+            return True
+
+        return False
+
+
+    # ------------------------------------------------------
+    # Run YOLO
+    # ------------------------------------------------------
+
+    def _infer(self, frame):
+
+        return self.model.predict(
+
+            frame,
+
+            imgsz=self.image_size,
+
+            conf=self.confidence,
+
+            iou=self.iou,
+
+            device=self.device,
+
+            verbose=False,
+
+        )[0]
+    # ------------------------------------------------------
+    # Main Detection Pipeline
+    # ------------------------------------------------------
+
+    def process(
+        self,
+        frame: np.ndarray,
+        roi_mask: np.ndarray | None = None
+    ) -> Dict:
+        """
+        Process a frame and return structured detection results.
 
         Returns
         -------
-        detections : list of dicts
-            {bbox, class_id, class_name, confidence}
-        emergency  : bool  (ambulance / fire-truck proxy – large fast blob)
-        frame_out  : annotated frame
+        dict
         """
-        processed = self._adaptive_clahe(frame)
 
-        if roi_mask is not None:
-            processed = cv2.bitwise_and(processed, processed, mask=roi_mask)
+        start_time = time.perf_counter()
 
-        results = self.model.predict(
-            processed,
-            conf=CONF_THRESHOLD,
-            iou=IOU_THRESHOLD,
-            imgsz=IMG_SIZE,
-            verbose=False,
-        )[0]
+        original = frame.copy()
+
+        # -----------------------------------------------
+        # Enhancement
+        # -----------------------------------------------
+
+        enhanced = self._enhance_frame(original)
+
+        enhanced = self._apply_roi(
+            enhanced,
+            roi_mask
+        )
+
+        # -----------------------------------------------
+        # YOLO Inference
+        # -----------------------------------------------
+
+        results = self._infer(enhanced)
 
         detections = []
-        emergency  = False
 
-        for box in results.boxes:
-            cls_id = int(box.cls[0])
-            conf   = float(box.conf[0])
-            xyxy   = box.xyxy[0].cpu().numpy().astype(int)
-            x1, y1, x2, y2 = xyxy
+        emergency = False
 
-            # Skip tiny boxes (< 400 px²) as per paper's preprocessing
-            if (x2 - x1) * (y2 - y1) < 400:
-                continue
+        # -----------------------------------------------
+        # Parse Detections
+        # -----------------------------------------------
 
-            class_name = CLASSES.get(cls_id,
-                         INDIAN_CLASSES.get(cls_id, f"cls_{cls_id}"))
+        if results.boxes is not None:
 
-            # Heuristic emergency detection: large fast-moving box
-            area = (x2 - x1) * (y2 - y1)
-            if class_name == "bus" and area > 0.15 * frame.shape[0] * frame.shape[1]:
-                emergency = True
+            for box in results.boxes:
 
-            detections.append({
-                "bbox":       (x1, y1, x2, y2),
-                "class_id":   cls_id,
-                "class_name": class_name,
-                "confidence": conf,
-            })
+                cls_id = int(box.cls[0])
 
-        frame_out = results.plot()
-        return detections, emergency, frame_out
+                if cls_id not in self.allowed_classes:
+                    continue
+
+                confidence = float(box.conf[0])
+
+                x1, y1, x2, y2 = (
+                    box.xyxy[0]
+                    .cpu()
+                    .numpy()
+                    .astype(int)
+                )
+
+                bbox = (
+                    x1,
+                    y1,
+                    x2,
+                    y2
+                )
+
+                area = self._area(bbox)
+
+                # Ignore tiny detections
+
+                if area < 400:
+                    continue
+
+                class_name = self.allowed_classes[cls_id]
+
+                center = self._center(bbox)
+
+                emergency = (
+                    emergency
+                    or
+                    self._detect_emergency(
+                        class_name,
+                        bbox,
+                        frame.shape
+                    )
+                )
+
+                detections.append(
+
+                    {
+
+                        "id": None,
+
+                        "class_id": cls_id,
+
+                        "class_name": class_name,
+
+                        "confidence": round(
+                            confidence,
+                            3
+                        ),
+
+                        "bbox": bbox,
+
+                        "center": center,
+
+                        "area": area,
+
+                    }
+
+                )
+
+        # -----------------------------------------------
+        # Performance
+        # -----------------------------------------------
+
+        processing_time = time.perf_counter() - start_time
+
+        fps = (
+            1 / processing_time
+            if processing_time > 0
+            else 0
+        )
+
+        return {
+
+            "frame": enhanced,
+
+            "detections": detections,
+
+            "vehicle_count": len(detections),
+
+            "processing_time": round(
+                processing_time,
+                4
+            ),
+
+            "fps": round(
+                fps,
+                2
+            ),
+
+            "emergency": emergency,
+
+        }
